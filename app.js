@@ -613,6 +613,55 @@ function setFormValue(fieldName, value) {
   }
 }
 
+const MAX_SUPPLY_PRESENTATIONS = 40;
+
+function getCimaDetailUrl() {
+  return String(CIMA_CONFIG.searchUrl).replace(/\/medicamentos\/?$/, "/medicamento");
+}
+
+async function fetchCimaJson(url) {
+  const response = await fetch(url, { headers: { Accept: "application/json" } });
+  // CIMA responde 204 (sin cuerpo) cuando el identificador no existe.
+  if (response.status === 204) return null;
+  if (!response.ok) throw new Error(`CIMA HTTP ${response.status}`);
+  return response.json();
+}
+
+/**
+ * Consulta problemas de suministro de un medicamento.
+ * La búsqueda de CIMA devuelve nregistro (no CN) y el filtro real de suministro es /psuministro/{cn},
+ * así que: detalle -> CN de cada presentación -> /psuministro/{cn}.
+ * `identifier` puede ser un nregistro (caso habitual) o un CN.
+ */
+async function fetchSupplyStatus(identifier) {
+  const detailUrl = getCimaDetailUrl();
+  const encoded = encodeURIComponent(identifier);
+  const detail = (await fetchCimaJson(`${detailUrl}?nregistro=${encoded}`)) || (await fetchCimaJson(`${detailUrl}?cn=${encoded}`));
+  if (!detail) throw new Error("Identificador no encontrado en CIMA");
+
+  const cns = (detail.presentaciones || []).map((presentation) => String(presentation.cn || "")).filter(Boolean);
+  if (!cns.length) throw new Error("CIMA no devuelve presentaciones para este medicamento");
+
+  const checked = cns.slice(0, MAX_SUPPLY_PRESENTATIONS);
+  const results = await Promise.all(checked.map((cn) => fetchCimaJson(`${CIMA_CONFIG.supplyUrl}/${encodeURIComponent(cn)}`)));
+
+  const active = [];
+  results.forEach((data) => {
+    (data?.resultados || []).forEach((entry) => {
+      if (entry.activo !== false) active.push(entry);
+    });
+  });
+
+  const notes = Array.from(new Set(active.map((entry) => String(entry.observ || "").trim()).filter(Boolean)));
+  const affected = new Set(active.map((entry) => String(entry.cn || ""))).size;
+  const partial = cns.length > checked.length ? ` (se comprobaron ${checked.length} de ${cns.length} presentaciones)` : "";
+  const note = active.length
+    ? `${affected} de ${checked.length} presentaciones afectadas. ${notes.join(" | ")}${partial}`.trim()
+    : partial.trim();
+
+  return { hasIssue: active.length > 0, note };
+}
+
 async function loadSupplyInfo(cn) {
   if (!cn) {
     renderSupplyFeedback(false, "Sin CN. No se pudo comprobar suministro.");
@@ -620,18 +669,15 @@ async function loadSupplyInfo(cn) {
   }
 
   try {
-    const endpoint = `${CIMA_CONFIG.supplyUrl}?cn=${encodeURIComponent(cn)}`;
-    const response = await fetch(endpoint, { headers: { Accept: "application/json" } });
-    if (!response.ok) throw new Error(`CIMA suministro HTTP ${response.status}`);
-
-    const data = await response.json();
-    const hasIssue = Boolean(data?.tiene_psuministro ?? data?.psuministro ?? data?.problema_suministro);
-    const note = String(data?.observ_psuministro || data?.observacion || data?.detalle || "").trim();
+    const { hasIssue, note } = await fetchSupplyStatus(cn);
+    // Si el usuario cambió de medicamento mientras se consultaba, se descarta el resultado.
+    if (!state.cima.selected || state.cima.selected.cn !== cn) return;
 
     setFormValue("tiene_psuministro", hasIssue ? "Sí" : "No");
     setFormValue("observ_psuministro", note);
     renderSupplyFeedback(hasIssue, note);
   } catch (error) {
+    if (!state.cima.selected || state.cima.selected.cn !== cn) return;
     setFormValue("tiene_psuministro", "");
     setFormValue("observ_psuministro", "");
     renderSupplyFeedback(false, "No fue posible consultar suministro en CIMA. Continúa en modo manual.");
