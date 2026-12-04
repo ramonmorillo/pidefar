@@ -20,6 +20,7 @@
       <nav class="tabs" aria-label="Vistas de la aplicación">
         <button id="tabSolicitudes" class="tab-btn active" type="button" data-tab="solicitudes">Solicitudes</button>
         <button id="tabShortages" class="tab-btn" type="button" data-tab="shortages">Problemas de suministro</button>
+        <button id="tabReport" class="tab-btn" type="button" data-tab="report">Informe por laboratorio/proveedor</button>
       </nav>
 
       <section id="viewSolicitudes" class="tab-view active">
@@ -87,6 +88,8 @@
               <input type="hidden" name="presentacion_normalizada" />
               <input type="hidden" name="cn" />
               <input type="hidden" name="nombre_cima" />
+              <input type="hidden" name="laboratorio_titular" />
+              <input type="hidden" name="laboratorio_comercializador" />
               <input type="hidden" name="tiene_psuministro" />
               <input type="hidden" name="observ_psuministro" />
 
@@ -154,6 +157,7 @@
                     <th>Observaciones solicitante</th>
                     <th>Observaciones tramitador</th>
                     <th>Extranjeros</th>
+                    <th>Proveedor</th>
                     <th>Alerta suministro</th>
                     <th>Gestión</th>
                   </tr>
@@ -231,9 +235,66 @@
           </section>
         </main>
       </section>
+
+      <section id="viewReport" class="tab-view">
+        <main class="single-column-layout">
+          <section class="card list-card report-card">
+            <div class="section-head report-head">
+              <h2>Informe por laboratorio / proveedor</h2>
+              <div class="report-actions">
+                <button id="reportCsvBtn" class="btn btn-secondary" type="button">Exportar CSV</button>
+                <button id="reportPrintBtn" class="btn btn-secondary" type="button">Imprimir</button>
+              </div>
+            </div>
+
+            <div class="report-filters">
+              <label>
+                Agrupar por
+                <select id="reportGroupBy">
+                  <option value="laboratorio_titular">Laboratorio titular</option>
+                  <option value="laboratorio_comercializador">Laboratorio comercializador</option>
+                  <option value="proveedor">Proveedor</option>
+                </select>
+              </label>
+              <label>
+                Creada desde
+                <input id="reportDesde" type="date" />
+              </label>
+              <label>
+                Creada hasta
+                <input id="reportHasta" type="date" />
+              </label>
+              <label>
+                Estado
+                <select id="reportEstado">
+                  <option value="">Todos los estados</option>
+                </select>
+              </label>
+              <label>
+                Área
+                <input id="reportArea" type="search" placeholder="Filtrar área..." />
+              </label>
+              <label class="toggle-inline">
+                <input id="reportHistorical" type="checkbox" />
+                Incluir histórico / cerrados
+              </label>
+            </div>
+
+            <div id="reportSummary" class="report-summary" aria-live="polite"></div>
+            <div id="reportGroups" class="report-groups"></div>
+            <p id="reportEmpty" class="empty-state hidden">No hay solicitudes con los filtros del informe.</p>
+
+            <footer class="report-footer">
+              <p id="reportFooterText"></p>
+              <p id="reportGeneratedText"></p>
+            </footer>
+          </section>
+        </main>
+      </section>
     </div>
 
     <script src="config.js"></script>
+    <script src="report.js"></script>
     <script src="app.js"></script>
   </body>
 </html>
