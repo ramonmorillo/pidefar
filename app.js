@@ -19,6 +19,10 @@ const state = {
     fechaNecesidad: "",
     showHistorical: false,
   },
+  report: {
+    lastGroups: [],
+    lastMode: "laboratorio_titular",
+  },
   cima: {
     debounceTimer: null,
     selected: null,
@@ -66,6 +70,21 @@ const dom = {
   shortagesTableBody: document.getElementById("shortagesTableBody"),
   shortagesEmptyState: document.getElementById("shortagesEmptyState"),
   shortageMedicamentoInput: document.getElementById("shortageMedicamentoInput"),
+  tabReport: document.getElementById("tabReport"),
+  viewReport: document.getElementById("viewReport"),
+  reportGroupBy: document.getElementById("reportGroupBy"),
+  reportDesde: document.getElementById("reportDesde"),
+  reportHasta: document.getElementById("reportHasta"),
+  reportEstado: document.getElementById("reportEstado"),
+  reportArea: document.getElementById("reportArea"),
+  reportHistorical: document.getElementById("reportHistorical"),
+  reportSummary: document.getElementById("reportSummary"),
+  reportGroups: document.getElementById("reportGroups"),
+  reportEmpty: document.getElementById("reportEmpty"),
+  reportFooterText: document.getElementById("reportFooterText"),
+  reportGeneratedText: document.getElementById("reportGeneratedText"),
+  reportCsvBtn: document.getElementById("reportCsvBtn"),
+  reportPrintBtn: document.getElementById("reportPrintBtn"),
 };
 
 document.addEventListener("DOMContentLoaded", async () => {
@@ -128,6 +147,8 @@ function bindEvents() {
 
   dom.tabSolicitudes.addEventListener("click", () => setActiveTab("solicitudes"));
   dom.tabShortages.addEventListener("click", () => setActiveTab("shortages"));
+  dom.tabReport.addEventListener("click", () => setActiveTab("report"));
+  bindReportEvents();
 
   dom.addShortageBtn.addEventListener("click", showShortageForm);
   dom.cancelShortageBtn.addEventListener("click", hideShortageForm);
@@ -183,11 +204,17 @@ function hideShortageForm() {
 function setActiveTab(tabName) {
   state.activeTab = tabName;
   const isSolicitudes = tabName === "solicitudes";
+  const isReport = tabName === "report";
 
   dom.tabSolicitudes.classList.toggle("active", isSolicitudes);
-  dom.tabShortages.classList.toggle("active", !isSolicitudes);
+  dom.tabShortages.classList.toggle("active", tabName === "shortages");
+  dom.tabReport.classList.toggle("active", isReport);
   dom.viewSolicitudes.classList.toggle("active", isSolicitudes);
-  dom.viewShortages.classList.toggle("active", !isSolicitudes);
+  dom.viewShortages.classList.toggle("active", tabName === "shortages");
+  dom.viewReport.classList.toggle("active", isReport);
+  document.body.classList.toggle("report-active", isReport);
+
+  if (isReport) renderReport();
 }
 
 async function loadRequests({ silent = false } = {}) {
@@ -206,6 +233,7 @@ async function loadRequests({ silent = false } = {}) {
     state.requests = list;
     populateEstadoFilter(list);
     renderTable();
+    if (state.activeTab === "report") renderReport();
   } catch (error) {
     if (!silent) {
       showMessage(`No se pudieron cargar solicitudes. Verifica conexión con Google Apps Script (${error.message}).`, "error");
@@ -253,6 +281,9 @@ async function handleCreateRequest(event) {
     if (String(payload.extranjeros || "").trim() && !Object.prototype.hasOwnProperty.call(savedItem, "extranjeros")) {
       // El backend desplegado no tiene la columna "extranjeros": el texto no se ha guardado y desaparecerá al refrescar.
       showMessage("⚠️ Solicitud creada, pero el campo Extranjeros NO se ha guardado: el Apps Script desplegado no tiene la columna \"extranjeros\". Publica una nueva versión del backend.", "error");
+    } else if (String(payload.laboratorio_titular || "").trim() && !Object.prototype.hasOwnProperty.call(savedItem, "laboratorio_titular")) {
+      // Backend anterior a v1.3: el laboratorio no se ha guardado y el informe lo mostrará como "Sin identificar".
+      showMessage("⚠️ Solicitud creada, pero el laboratorio NO se ha guardado: el Apps Script desplegado es anterior a la v1.3. Publica una nueva versión del backend.", "error");
     } else {
       showMessage(`✅ Solicitud creada para "${payload.medicamento || payload.medicamento_normalizado || "medicamento"}".`, "success");
     }
@@ -439,6 +470,8 @@ function parseCimaSearchResults(rawResults) {
       return {
         id: `${cn}-${nombre}-${presentacion}`,
         cn: String(cn || ""),
+        laboratorio_titular: cleanLabName(item.labtitular),
+        laboratorio_comercializador: cleanLabName(item.labcomercializador),
         nombre_cima: String(nombre || "").trim(),
         medicamento_normalizado: String(item.principioActivo || item.medicamento || nombre || "").trim(),
         presentacion_normalizada: String(presentacion || "").trim(),
@@ -446,6 +479,12 @@ function parseCimaSearchResults(rawResults) {
       };
     })
     .filter((entry) => entry.label);
+}
+
+function cleanLabName(value) {
+  const text = String(value ?? "").replace(/\s+/g, " ").trim();
+  // CIMA usa "No Procede" cuando no hay comercializador: no es un laboratorio real.
+  return window.ReportLogic.isEmptyLabValue(text) ? "" : text;
 }
 
 function dedupeCimaOptions(options) {
@@ -552,6 +591,8 @@ function fillHiddenCimaFields(option) {
   setFormValue("presentacion_normalizada", option.presentacion_normalizada || "");
   setFormValue("cn", option.cn || "");
   setFormValue("nombre_cima", option.nombre_cima || "");
+  setFormValue("laboratorio_titular", option.laboratorio_titular || "");
+  setFormValue("laboratorio_comercializador", option.laboratorio_comercializador || "");
 }
 
 function resetHiddenCimaFields() {
@@ -559,6 +600,8 @@ function resetHiddenCimaFields() {
   setFormValue("presentacion_normalizada", "");
   setFormValue("cn", "");
   setFormValue("nombre_cima", "");
+  setFormValue("laboratorio_titular", "");
+  setFormValue("laboratorio_comercializador", "");
   setFormValue("tiene_psuministro", "");
   setFormValue("observ_psuministro", "");
 }
@@ -570,6 +613,55 @@ function setFormValue(fieldName, value) {
   }
 }
 
+const MAX_SUPPLY_PRESENTATIONS = 40;
+
+function getCimaDetailUrl() {
+  return String(CIMA_CONFIG.searchUrl).replace(/\/medicamentos\/?$/, "/medicamento");
+}
+
+async function fetchCimaJson(url) {
+  const response = await fetch(url, { headers: { Accept: "application/json" } });
+  // CIMA responde 204 (sin cuerpo) cuando el identificador no existe.
+  if (response.status === 204) return null;
+  if (!response.ok) throw new Error(`CIMA HTTP ${response.status}`);
+  return response.json();
+}
+
+/**
+ * Consulta problemas de suministro de un medicamento.
+ * La búsqueda de CIMA devuelve nregistro (no CN) y el filtro real de suministro es /psuministro/{cn},
+ * así que: detalle -> CN de cada presentación -> /psuministro/{cn}.
+ * `identifier` puede ser un nregistro (caso habitual) o un CN.
+ */
+async function fetchSupplyStatus(identifier) {
+  const detailUrl = getCimaDetailUrl();
+  const encoded = encodeURIComponent(identifier);
+  const detail = (await fetchCimaJson(`${detailUrl}?nregistro=${encoded}`)) || (await fetchCimaJson(`${detailUrl}?cn=${encoded}`));
+  if (!detail) throw new Error("Identificador no encontrado en CIMA");
+
+  const cns = (detail.presentaciones || []).map((presentation) => String(presentation.cn || "")).filter(Boolean);
+  if (!cns.length) throw new Error("CIMA no devuelve presentaciones para este medicamento");
+
+  const checked = cns.slice(0, MAX_SUPPLY_PRESENTATIONS);
+  const results = await Promise.all(checked.map((cn) => fetchCimaJson(`${CIMA_CONFIG.supplyUrl}/${encodeURIComponent(cn)}`)));
+
+  const active = [];
+  results.forEach((data) => {
+    (data?.resultados || []).forEach((entry) => {
+      if (entry.activo !== false) active.push(entry);
+    });
+  });
+
+  const notes = Array.from(new Set(active.map((entry) => String(entry.observ || "").trim()).filter(Boolean)));
+  const affected = new Set(active.map((entry) => String(entry.cn || ""))).size;
+  const partial = cns.length > checked.length ? ` (se comprobaron ${checked.length} de ${cns.length} presentaciones)` : "";
+  const note = active.length
+    ? `${affected} de ${checked.length} presentaciones afectadas. ${notes.join(" | ")}${partial}`.trim()
+    : partial.trim();
+
+  return { hasIssue: active.length > 0, note };
+}
+
 async function loadSupplyInfo(cn) {
   if (!cn) {
     renderSupplyFeedback(false, "Sin CN. No se pudo comprobar suministro.");
@@ -577,18 +669,15 @@ async function loadSupplyInfo(cn) {
   }
 
   try {
-    const endpoint = `${CIMA_CONFIG.supplyUrl}?cn=${encodeURIComponent(cn)}`;
-    const response = await fetch(endpoint, { headers: { Accept: "application/json" } });
-    if (!response.ok) throw new Error(`CIMA suministro HTTP ${response.status}`);
-
-    const data = await response.json();
-    const hasIssue = Boolean(data?.tiene_psuministro ?? data?.psuministro ?? data?.problema_suministro);
-    const note = String(data?.observ_psuministro || data?.observacion || data?.detalle || "").trim();
+    const { hasIssue, note } = await fetchSupplyStatus(cn);
+    // Si el usuario cambió de medicamento mientras se consultaba, se descarta el resultado.
+    if (!state.cima.selected || state.cima.selected.cn !== cn) return;
 
     setFormValue("tiene_psuministro", hasIssue ? "Sí" : "No");
     setFormValue("observ_psuministro", note);
     renderSupplyFeedback(hasIssue, note);
   } catch (error) {
+    if (!state.cima.selected || state.cima.selected.cn !== cn) return;
     setFormValue("tiene_psuministro", "");
     setFormValue("observ_psuministro", "");
     renderSupplyFeedback(false, "No fue posible consultar suministro en CIMA. Continúa en modo manual.");
@@ -689,6 +778,7 @@ function renderTable() {
       <td>${escapeHtml(item.observaciones || "-")}</td>
       <td>${renderProcessorNotesCell(item)}</td>
       <td>${escapeHtml(item.extranjeros || "-")}</td>
+      <td>${renderProviderCell(item)}</td>
       <td>
         <span class="tag ${supplyInfo.css}" title="${escapeHtml(supplyInfo.note || "")}">${escapeHtml(supplyInfo.label)}</span>
         ${shortageAlert ? `<div class="tag shortage-linked" title="${escapeHtml(shortageAlert.note)}">Problema de suministro</div>` : ""}
@@ -709,6 +799,11 @@ function renderTable() {
         const selectedStatus = event.target.value;
         handleStatusChange(item.id, selectedStatus, event.target);
       });
+    }
+
+    const saveProviderBtn = row.querySelector(".provider-save");
+    if (saveProviderBtn) {
+      saveProviderBtn.addEventListener("click", () => handleProviderSave(item.id, row));
     }
 
     const saveNotesBtn = row.querySelector(".processor-notes-save");
@@ -782,6 +877,49 @@ function renderProcessorNotesCell(item) {
       <button class="btn btn-secondary processor-notes-save" type="button" data-id="${escapeHtml(String(item.id || ""))}">Guardar</button>
     </div>
   `;
+}
+
+function renderProviderCell(item) {
+  if (!state.user.isAdmin) {
+    return escapeHtml(item.proveedor || "-");
+  }
+
+  return `
+    <div class="processor-notes-control">
+      <input class="provider-input" type="text" value="${escapeHtml(item.proveedor || "")}" maxlength="120" />
+      <button class="btn btn-secondary provider-save" type="button">Guardar</button>
+    </div>
+  `;
+}
+
+async function handleProviderSave(id, row) {
+  const button = row.querySelector(".provider-save");
+  const input = row.querySelector(".provider-input");
+  if (!button || !input) return;
+  const proveedor = input.value.trim();
+
+  button.disabled = true;
+  try {
+    await postToApi({
+      action: "update_provider",
+      payload: {
+        id,
+        proveedor,
+        updated_by: state.user.name || "tramitador",
+      },
+    });
+
+    const target = state.requests.find((item) => String(item.id) === String(id));
+    if (target) {
+      target.proveedor = proveedor;
+      target.updated_at = new Date().toISOString();
+    }
+    showMessage("✅ Proveedor guardado.", "success");
+  } catch (error) {
+    showMessage(`No se pudo guardar el proveedor: ${error.message}`, "error");
+  } finally {
+    button.disabled = false;
+  }
 }
 
 async function handleProcessorNotesSave(id, row) {
@@ -1012,6 +1150,186 @@ function setupAutoRefresh() {
       loadAllData({ silent: true });
     }
   }, AUTO_REFRESH_MS);
+}
+
+// ---------- Informe por laboratorio / proveedor ----------
+
+function bindReportEvents() {
+  [dom.reportGroupBy, dom.reportDesde, dom.reportHasta, dom.reportEstado, dom.reportHistorical].forEach((element) => {
+    element.addEventListener("change", renderReport);
+  });
+  dom.reportArea.addEventListener("input", renderReport);
+  dom.reportCsvBtn.addEventListener("click", exportReportCsv);
+  dom.reportPrintBtn.addEventListener("click", () => window.print());
+
+  // Al imprimir se despliegan todos los grupos (y se restauran después).
+  window.addEventListener("beforeprint", () => {
+    if (state.activeTab !== "report") return;
+    updateReportFooter();
+    dom.reportGroups.querySelectorAll("details").forEach((details) => {
+      details.dataset.wasOpen = details.open ? "1" : "";
+      details.open = true;
+    });
+  });
+  window.addEventListener("afterprint", () => {
+    dom.reportGroups.querySelectorAll("details").forEach((details) => {
+      if ("wasOpen" in details.dataset) {
+        details.open = details.dataset.wasOpen === "1";
+        delete details.dataset.wasOpen;
+      }
+    });
+  });
+}
+
+function updateReportFooter() {
+  const now = new Date();
+  dom.reportFooterText.textContent = window.ReportLogic.buildFooterText(now);
+  dom.reportGeneratedText.textContent = window.ReportLogic.buildGeneratedText(now);
+}
+
+function populateReportEstado() {
+  const previous = dom.reportEstado.value;
+  const estados = new Set(STATUS_OPTIONS);
+  state.requests.forEach((item) => {
+    if (item.estado) estados.add(item.estado);
+  });
+
+  dom.reportEstado.innerHTML = "<option value=''>Todos los estados</option>";
+  Array.from(estados)
+    .sort((a, b) => a.localeCompare(b, "es"))
+    .forEach((estado) => {
+      const option = document.createElement("option");
+      option.value = estado;
+      option.textContent = estado;
+      dom.reportEstado.appendChild(option);
+    });
+  dom.reportEstado.value = estados.has(previous) ? previous : "";
+}
+
+function readReportFilters() {
+  return {
+    desde: dom.reportDesde.value,
+    hasta: dom.reportHasta.value,
+    estado: dom.reportEstado.value,
+    area: dom.reportArea.value.trim(),
+    includeHistorical: dom.reportHistorical.checked,
+  };
+}
+
+function describeReportFilters(filters) {
+  const parts = [];
+  if (filters.desde || filters.hasta) {
+    parts.push(`creadas ${filters.desde ? `desde ${formatIsoDay(filters.desde)}` : ""}${filters.desde && filters.hasta ? " " : ""}${filters.hasta ? `hasta ${formatIsoDay(filters.hasta)}` : ""}`);
+  } else {
+    parts.push("todas las fechas");
+  }
+  parts.push(filters.estado ? `estado: ${filters.estado}` : "todos los estados");
+  if (filters.area) parts.push(`área contiene "${filters.area}"`);
+  parts.push(filters.includeHistorical ? "histórico incluido" : "histórico excluido");
+  return parts.join(" · ");
+}
+
+function formatIsoDay(isoDay) {
+  const [year, month, day] = String(isoDay).split("-");
+  return year && month && day ? `${day}/${month}/${year}` : isoDay;
+}
+
+function renderReport() {
+  const logic = window.ReportLogic;
+  const mode = dom.reportGroupBy.value || "laboratorio_titular";
+
+  // Conserva los grupos desplegados entre refrescos automáticos.
+  const openKeys = new Set(
+    Array.from(dom.reportGroups.querySelectorAll("details[open]")).map((details) => details.dataset.groupKey)
+  );
+
+  populateReportEstado();
+  const filters = readReportFilters();
+  const { items, excludedNoDate } = logic.filterRequests(state.requests, filters, isVisibleInActiveView);
+  const groups = logic.groupRequests(items, mode, STATUS_OPTIONS);
+  state.report.lastGroups = groups;
+  state.report.lastMode = mode;
+
+  const modeLabel = logic.GROUP_MODES[mode].label;
+  const unidentified = groups.find((group) => group.unidentified);
+  const named = groups.length - (unidentified ? 1 : 0);
+  dom.reportSummary.innerHTML = `
+    <div><strong>${items.length}</strong> solicitudes · <strong>${named}</strong> ${escapeHtml(modeLabel.toLowerCase())}(s) identificado(s)${unidentified ? ` · <strong>${unidentified.total}</strong> sin identificar` : ""}</div>
+    <div>Criterios: ${escapeHtml(describeReportFilters(filters))}</div>
+    ${excludedNoDate ? `<div class="report-warning">⚠️ ${excludedNoDate} solicitud(es) sin fecha de creación válida quedan fuera por el filtro de fechas.</div>` : ""}
+  `;
+
+  dom.reportGroups.innerHTML = groups.map((group) => renderReportGroup(group, mode, openKeys)).join("");
+  dom.reportEmpty.classList.toggle("hidden", groups.length > 0);
+  dom.reportCsvBtn.disabled = groups.length === 0;
+  updateReportFooter();
+}
+
+function renderReportGroup(group, mode, openKeys) {
+  const groupKey = `${mode}|${group.key}`;
+  const stateTags = Object.keys(group.byEstado)
+    .sort((a, b) => {
+      const ia = STATUS_OPTIONS.indexOf(a);
+      const ib = STATUS_OPTIONS.indexOf(b);
+      return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || a.localeCompare(b, "es");
+    })
+    .map((estado) => `<span class="tag ${stateClass(estado)}">${escapeHtml(estado)}: ${group.byEstado[estado]}</span>`)
+    .join("");
+
+  const rows = group.items
+    .map(
+      (item) => `
+        <tr>
+          <td>${formatDate(item.created_at)}</td>
+          <td>${escapeHtml(item.medicamento || item.medicamento_normalizado || "-")}</td>
+          <td>${escapeHtml(item.presentacion || item.presentacion_normalizada || "-")}</td>
+          <td>${escapeHtml(getRequestQuantity(item))}</td>
+          <td>${escapeHtml(item.area || "-")}</td>
+          <td>${escapeHtml(item.created_by || "-")}</td>
+          <td><span class="tag ${stateClass(item.estado)}">${escapeHtml(item.estado || "Pendiente")}</span></td>
+        </tr>`
+    )
+    .join("");
+
+  return `
+    <details class="report-group${group.unidentified ? " report-unidentified" : ""}" data-group-key="${escapeHtml(groupKey)}"${openKeys.has(groupKey) ? " open" : ""}>
+      <summary>
+        <span class="report-group-name">${escapeHtml(group.name)}</span>
+        <span class="report-group-total">${group.total} solicitud${group.total === 1 ? "" : "es"}</span>
+        <span class="report-group-states">${stateTags}</span>
+      </summary>
+      <div class="table-wrapper">
+        <table>
+          <thead>
+            <tr><th>Fecha</th><th>Medicamento</th><th>Presentación</th><th>Cantidad</th><th>Área</th><th>Solicitante</th><th>Estado</th></tr>
+          </thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+    </details>`;
+}
+
+function exportReportCsv() {
+  const groups = state.report.lastGroups;
+  if (!groups.length) {
+    showMessage("No hay datos que exportar con los filtros actuales.", "error");
+    return;
+  }
+
+  const csv = window.ReportLogic.buildCsv(groups, state.report.lastMode, (item) => {
+    const quantity = getRequestQuantity(item);
+    return quantity === "-" ? "" : quantity;
+  });
+  const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  const today = window.ReportLogic.localDateKey(new Date());
+  link.href = url;
+  link.download = `informe_${state.report.lastMode}_${today}.csv`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function escapeHtml(value = "") {
